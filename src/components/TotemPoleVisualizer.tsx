@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import type { TotemStatus, PowerState } from '../types/totem';
 import usbService from '../services/usbService';
-import demoModeService from '../services/demoModeService';
+import demoModeService from '../services/platform/demoModeService';
 
 interface TotemPoleVisualizerProps {
   onTotemDoubleClick: (totem: TotemStatus) => void;

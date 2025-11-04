@@ -1,7 +1,7 @@
 // src/services/demoModeService.ts
 // This simulates real hardware for demo purposes
 
-import type { TotemStatus, SoftwareFault, HardwareFault } from '../types/totem';
+import type { TotemStatus, SoftwareFault, HardwareFault } from '../../types/totem';
 
 export class DemoModeService {
   private demoTotems: TotemStatus[] = [];

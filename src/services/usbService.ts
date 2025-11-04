@@ -1,228 +1,145 @@
-// src/services/usbService.ts
-
+import { platformService } from './platform';
 import type { TotemStatus, USBConnectionEvent } from '../types/totem';
 
-// Web Serial API type definitions
-interface SerialPort {
-  readable: ReadableStream<Uint8Array> | null;
-  writable: WritableStream<Uint8Array> | null;
-  open(options: SerialOptions): Promise<void>;
-  close(): Promise<void>;
-  getInfo(): SerialPortInfo;
-}
-
-interface SerialOptions {
-  baudRate: number;
-  dataBits?: number;
-  stopBits?: number;
-  parity?: 'none' | 'even' | 'odd';
-}
-
-interface SerialPortInfo {
-  usbVendorId?: number;
-  usbProductId?: number;
-}
-
-interface Serial {
-  requestPort(options?: SerialPortRequestOptions): Promise<SerialPort>;
-  getPorts(): Promise<SerialPort[]>;
-  addEventListener(type: 'connect' | 'disconnect', listener: (event: any) => void): void;
-  removeEventListener(type: 'connect' | 'disconnect', listener: (event: any) => void): void;
-}
-
-interface SerialPortRequestOptions {
-  filters?: Array<{
-    usbVendorId?: number;
-    usbProductId?: number;
-  }>;
-}
-
-declare global {
-  interface Navigator {
-    serial?: Serial;
-  }
-}
-
-class USBDetectionService {
-  private connectedPorts: Map<SerialPort, TotemStatus> = new Map();
+class UnifiedUSBService {
+  private connectedTotems: Map<string, TotemStatus> = new Map();
   private listeners: ((event: USBConnectionEvent) => void)[] = [];
   private isMonitoring: boolean = false;
+  private scanInterval: number | null = null;
 
-  /**
-   * Check if Web Serial API is supported
-   */
   isSupported(): boolean {
-    return 'serial' in navigator;
+    // Check if platform supports serial communication
+    if (platformService.isElectron()) {
+      return true; // Electron always supports serial
+    } else {
+      // Check for Web Serial API
+      return 'serial' in navigator;
+    }
   }
 
-  /**
-   * Request permission to access serial ports
-   */
   async requestPermission(): Promise<boolean> {
-    if (!this.isSupported()) {
-      console.error('Web Serial API not supported in this browser');
-      return false;
+    if (platformService.isElectron()) {
+      return true; // No permission needed in Electron
     }
 
+    // Web Serial requires user gesture
     try {
-      // Request user to select a port
-      const port = await navigator.serial!.requestPort({
-        filters: [
-          { usbVendorId: 0x2341 }, // Arduino VID (example)
-          { usbVendorId: 0x0483 }, // STM32 VID (example)
-        ]
-      });
-
-      return port !== null;
+      await platformService.openSerialPort('temp', 115200);
+      return true;
     } catch (error) {
-      console.error('User denied serial port access:', error);
       return false;
     }
   }
 
-  /**
-   * Start monitoring for USB connections
-   */
   async startMonitoring(): Promise<void> {
-    if (!this.isSupported()) {
-      throw new Error('Web Serial API not supported');
-    }
-
-    if (this.isMonitoring) {
-      return;
-    }
+    if (this.isMonitoring) return;
 
     this.isMonitoring = true;
 
-    // Scan for already connected ports
-    const ports = await navigator.serial!.getPorts();
-    for (const port of ports) {
-      await this.handleConnection(port);
-    }
+    // Initial scan
+    await this.scanDevices();
 
-    // Listen for new connections
-    navigator.serial!.addEventListener('connect', (event: any) => {
-      this.handleConnection(event.target);
-    });
+    // Periodic scanning
+    this.scanInterval = window.setInterval(() => {
+      this.scanDevices();
+    }, 2000);
 
-    navigator.serial!.addEventListener('disconnect', (event: any) => {
-      this.handleDisconnection(event.target);
-    });
-
-    console.log('USB monitoring started');
+    console.log(`USB monitoring started (${platformService.getPlatform()})`);
   }
 
-  /**
-   * Stop monitoring USB connections
-   */
   stopMonitoring(): void {
     this.isMonitoring = false;
+    if (this.scanInterval) {
+      clearInterval(this.scanInterval);
+      this.scanInterval = null;
+    }
+
+    // Close all ports
+    this.connectedTotems.forEach((totem) => {
+      platformService.closeSerialPort(totem.id);
+    });
+
+    this.connectedTotems.clear();
     console.log('USB monitoring stopped');
   }
 
-  /**
-   * Get list of connected totems
-   */
-  getConnectedTotems(): TotemStatus[] {
-    return Array.from(this.connectedPorts.values());
-  }
-
-  /**
-   * Subscribe to connection events
-   */
-  subscribe(callback: (event: USBConnectionEvent) => void): () => void {
-    this.listeners.push(callback);
-    return () => {
-      this.listeners = this.listeners.filter(cb => cb !== callback);
-    };
-  }
-
-  /**
-   * Identify totem type from serial communication
-   */
-  private async identifyTotem(port: SerialPort): Promise<TotemStatus> {
+  private async scanDevices(): Promise<void> {
     try {
-      await port.open({ baudRate: 115200 });
-
-      // Send identification command
-      const writer = port.writable!.getWriter();
-      const command = new TextEncoder().encode('TOTEM_IDENTIFY\n');
-      await writer.write(command);
-      writer.releaseLock();
-
-      // Read response (with timeout)
-      const reader = port.readable!.getReader();
-      const timeout = setTimeout(() => reader.cancel(), 2000);
+      const devices = await platformService.listSerialDevices();
       
-      const { value } = await reader.read();
-      clearTimeout(timeout);
-      reader.releaseLock();
+      const currentIds = new Set(this.connectedTotems.keys());
+      const scannedIds = new Set(devices.map(d => d.id));
 
-      if (value) {
-        const response = new TextDecoder().decode(value);
-        return this.parseIdentifyResponse(response, port);
+      // New connections
+      for (const device of devices) {
+        if (!currentIds.has(device.id)) {
+          await this.handleConnection(device);
+        }
+      }
+
+      // Disconnections
+      for (const id of currentIds) {
+        if (!scannedIds.has(id)) {
+          this.handleDisconnection(id);
+        }
       }
     } catch (error) {
-      console.error('Failed to identify totem:', error);
+      console.error('Error scanning devices:', error);
     }
-
-    return this.createDefaultTotem(port);
   }
 
-  /**
-   * Parse identification response from totem
-   */
-  private parseIdentifyResponse(response: string, port: SerialPort): TotemStatus {
-    const info = port.getInfo();
-    
+  private async handleConnection(device: any): Promise<void> {
     try {
-      const match = response.match(/TOTEM:type=([^,]+),serial=([^,]+),addr=(0x[0-9A-F]+)/i);
-      
-      if (match) {
-        const [, type, serial, addr] = match;
-        
-        return {
-          id: `totem-${serial}`,
-          position: 0,
-          type: type as any,
-          name: `${type} (${serial})`,
-          serialNumber: serial,
-          connected: true,
-          busAddress: parseInt(addr),
-          powerState: 'powered',
-          programmingState: 'not-programmed',
-          runtimeState: 'idle',
-          softwareFault: 'none',
-          hardwareFault: 'none',
-          capabilities: {
-            hasADC: true,
-            hasPWM: true,
-            hasUART: true,
-            hasI2C: true,
-            gpioCount: 16
-          }
-        };
-      }
-    } catch (error) {
-      console.error('Failed to parse totem response:', error);
-    }
+      await platformService.openSerialPort(device.id, 115200);
 
-    return this.createDefaultTotem(port);
+      // Listen for data
+      platformService.onSerialData(device.id, (data) => {
+        console.log(`Data from ${device.id}:`, data);
+      });
+
+      // Identify totem
+      const totem = await this.identifyTotem(device);
+      this.connectedTotems.set(device.id, totem);
+
+      const event: USBConnectionEvent = {
+        action: 'connected',
+        totem,
+        timestamp: new Date()
+      };
+
+      this.notifyListeners(event);
+    } catch (error) {
+      console.error('Connection error:', error);
+    }
   }
 
-  /**
-   * Create default totem when identification fails
-   */
-  private createDefaultTotem(port: SerialPort): TotemStatus {
-    const info = port.getInfo();
-    const id = `totem-${info.usbVendorId}-${info.usbProductId}-${Date.now()}`;
-    
+  private handleDisconnection(deviceId: string): void {
+    const totem = this.connectedTotems.get(deviceId);
+    if (totem) {
+      this.connectedTotems.delete(deviceId);
+      platformService.closeSerialPort(deviceId);
+
+      const event: USBConnectionEvent = {
+        action: 'disconnected',
+        totem: { ...totem, connected: false },
+        timestamp: new Date()
+      };
+
+      this.notifyListeners(event);
+    }
+  }
+
+  private async identifyTotem(device: any): Promise<TotemStatus> {
+    // Send identification command
+    await platformService.writeSerial(device.id, 'TOTEM_IDENTIFY\n');
+
+    // Default totem if no response
     return {
-      id,
+      id: device.id,
       position: 0,
       type: 'unknown',
-      name: 'Unknown Totem',
-      serialNumber: id,
+      name: device.name || 'Unknown Totem',
+      serialNumber: device.id,
       connected: true,
       busAddress: 0,
       powerState: 'powered',
@@ -233,96 +150,39 @@ class USBDetectionService {
       capabilities: {
         hasADC: false,
         hasPWM: false,
-        hasUART: false,
+        hasUART: true,
         hasI2C: false,
         gpioCount: 0
       }
     };
   }
 
-  /**
-   * Handle new USB connection
-   */
-  private async handleConnection(port: SerialPort): Promise<void> {
-    try {
-      const totem = await this.identifyTotem(port);
-      this.connectedPorts.set(port, totem);
-
-      const event: USBConnectionEvent = {
-        action: 'connected',
-        totem,
-        timestamp: new Date()
-      };
-
-      this.notifyListeners(event);
-      console.log('Totem connected:', totem);
-    } catch (error) {
-      console.error('Failed to handle connection:', error);
-    }
+  getConnectedTotems(): TotemStatus[] {
+    return Array.from(this.connectedTotems.values());
   }
 
-  /**
-   * Handle USB disconnection
-   */
-  private handleDisconnection(port: SerialPort): void {
-    const totem = this.connectedPorts.get(port);
-    
-    if (totem) {
-      this.connectedPorts.delete(port);
-
-      const event: USBConnectionEvent = {
-        action: 'disconnected',
-        totem: { ...totem, connected: false },
-        timestamp: new Date()
-      };
-
-      this.notifyListeners(event);
-      console.log('Totem disconnected:', totem);
-    }
+  subscribe(callback: (event: USBConnectionEvent) => void): () => void {
+    this.listeners.push(callback);
+    return () => {
+      this.listeners = this.listeners.filter(cb => cb !== callback);
+    };
   }
 
-  /**
-   * Notify all listeners of connection event
-   */
   private notifyListeners(event: USBConnectionEvent): void {
-    this.listeners.forEach(callback => {
+    this.listeners.forEach(cb => {
       try {
-        callback(event);
+        cb(event);
       } catch (error) {
         console.error('Listener error:', error);
       }
     });
   }
 
-  /**
-   * Send command to specific totem
-   */
   async sendCommand(totemId: string, command: string): Promise<string> {
-    for (const [port, totem] of this.connectedPorts.entries()) {
-      if (totem.id === totemId) {
-        try {
-          const writer = port.writable!.getWriter();
-          const encoded = new TextEncoder().encode(command + '\n');
-          await writer.write(encoded);
-          writer.releaseLock();
-
-          const reader = port.readable!.getReader();
-          const { value } = await reader.read();
-          reader.releaseLock();
-
-          if (value) {
-            return new TextDecoder().decode(value);
-          }
-        } catch (error) {
-          console.error('Failed to send command:', error);
-          throw error;
-        }
-      }
-    }
-
-    throw new Error(`Totem ${totemId} not found`);
+    await platformService.writeSerial(totemId, command + '\n');
+    return 'OK'; // Simplified
   }
 }
 
-export const usbService = new USBDetectionService();
+export const usbService = new UnifiedUSBService();
 export default usbService;

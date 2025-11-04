@@ -2,7 +2,7 @@
 
 import React, { useState, useRef } from 'react';
 import type { TotemStatus } from '../types/totem';
-import demoModeService from '../services/demoModeService';
+import demoModeService from '../services/platform/demoModeService';
 
 interface TotemProgrammingIDEProps {
   totem: TotemStatus;
